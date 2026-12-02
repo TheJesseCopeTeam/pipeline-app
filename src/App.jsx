@@ -7147,6 +7147,37 @@ async function loadDocumentBlob(docId, isCloud) {
   return localStorage.getItem(DOC_BLOB_PREFIX + docId);
 }
 
+// Return a real Blob (not base64) for the document. Used by openDocument and
+// downloadDocument because browsers REFUSE to navigate to data: URLs larger
+// than ~2MB — the old code set win.location.href = "data:application/pdf;base64,..."
+// which hung forever on any real-world NWMLS PDF. URL.createObjectURL has no
+// size limit.
+async function loadDocumentAsBlob(doc, isCloud) {
+  if (isCloud) {
+    try {
+      const user = await getCurrentUser();
+      if (!user) return null;
+      const path = `${user.id}/${doc.id}`;
+      const { data, error } = await supabase.storage.from(STORAGE_BUCKET).download(path);
+      if (!error && data) return data; // already a Blob
+      // Fall back to localStorage for older un-migrated docs
+    } catch (e) {
+      console.error("Cloud download failed:", e);
+    }
+  }
+  const base64 = localStorage.getItem(DOC_BLOB_PREFIX + doc.id);
+  if (!base64) return null;
+  try {
+    const bin = atob(base64);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    return new Blob([bytes], { type: doc.type || "application/octet-stream" });
+  } catch (e) {
+    console.error("base64 → Blob decode failed:", e);
+    return null;
+  }
+}
+
 async function removeDocumentBlob(docId, isCloud) {
   if (isCloud) {
     try {
@@ -7161,17 +7192,20 @@ async function removeDocumentBlob(docId, isCloud) {
 }
 
 async function downloadDocument(doc, isCloud) {
-  const base64 = await loadDocumentBlob(doc.id, isCloud);
-  if (!base64) {
+  const blob = await loadDocumentAsBlob(doc, isCloud);
+  if (!blob) {
     alert("Document data not found.");
     return;
   }
+  const url = URL.createObjectURL(blob);
   const link = document.createElement("a");
-  link.href = `data:${doc.type || "application/octet-stream"};base64,${base64}`;
+  link.href = url;
   link.download = doc.name;
   document.body.appendChild(link);
   link.click();
   document.body.removeChild(link);
+  // Give the browser a moment to start the download, then release the URL
+  setTimeout(() => URL.revokeObjectURL(url), 60_000);
 }
 
 async function openDocument(doc, isCloud) {
@@ -7182,27 +7216,36 @@ async function openDocument(doc, isCloud) {
     alert("Pop-up blocked. Allow pop-ups for this site, or use Download instead.");
     return;
   }
-  // Show a quick loading message while we fetch
   try {
     win.document.write('<html><body style="font-family:system-ui;padding:40px;color:#666">Loading document…</body></html>');
   } catch (e) {}
 
-  const base64 = await loadDocumentBlob(doc.id, isCloud);
-  if (!base64) {
+  const blob = await loadDocumentAsBlob(doc, isCloud);
+  if (!blob) {
     win.close();
     alert("Document data not found.");
     return;
   }
+  // Use an object URL — browsers accept these at any size, unlike data:
+  // URLs which are capped at ~2MB and silently fail to navigate above that
+  // (the old "stuck on Loading…" bug for any real-world NWMLS PDF).
+  const typed = doc.type ? blob : new Blob([blob], { type: doc.type || "application/octet-stream" });
+  const url = URL.createObjectURL(typed);
   if (doc.type?.startsWith("image/")) {
     win.document.open();
-    win.document.write(`<html><head><title>${escapeHTML(doc.name)}</title></head><body style="margin:0;background:#222;display:flex;align-items:center;justify-content:center;min-height:100vh"><img src="data:${doc.type};base64,${base64}" style="max-width:100%;max-height:100vh" /></body></html>`);
+    win.document.write(`<html><head><title>${escapeHTML(doc.name)}</title></head><body style="margin:0;background:#222;display:flex;align-items:center;justify-content:center;min-height:100vh"><img src="${url}" style="max-width:100%;max-height:100vh" /></body></html>`);
     win.document.close();
   } else if (doc.type === "application/pdf") {
-    win.location.href = `data:application/pdf;base64,${base64}`;
+    win.location.href = url;
   } else {
     win.close();
+    URL.revokeObjectURL(url);
     downloadDocument(doc, isCloud);
+    return;
   }
+  // Release the object URL after the tab's had a minute to render it. Can't
+  // revoke immediately — the new tab is still loading from it.
+  setTimeout(() => URL.revokeObjectURL(url), 5 * 60_000);
 }
 
 function escapeHTML(s) {

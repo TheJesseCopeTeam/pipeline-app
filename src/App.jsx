@@ -1210,6 +1210,13 @@ function MainApp({ user }) {
   // Supabase realtime echo of our own writes, which otherwise races with
   // optimistic UI updates (e.g. Quick Launch edits reverting mid-edit).
   const lastSettingsWriteRef = useRef(0);
+  // Promise chain that serializes cloud settings saves. Two rapid-fire
+  // updateSetting calls used to race — both would set state via their own
+  // functional setter (so the SECOND write did see the first's state), but
+  // the two saveSettings() HTTP calls could still land at Supabase in the
+  // wrong order, so a stale blob would overwrite the newer one. Chaining
+  // the writes keeps them in call order.
+  const settingsWriteChainRef = useRef(Promise.resolve());
   const [loading, setLoading] = useState(true);
   const [view, setView] = useState("home");
   const [editing, setEditing] = useState(null);
@@ -1271,7 +1278,34 @@ function MainApp({ user }) {
           setFutureBuyers(fb);
           setVendors(vds);
           setTodoLists(tl);
-          setAppSettings(st || {});
+          // Merge in anything from the local shadow that the cloud doesn't
+          // have (lost save, slow write, another tab clobbered it, etc.).
+          // For array fields (home_links, calendar_events, habits...) we
+          // union by a stable key so no entry gets silently dropped. For
+          // other fields the cloud wins when it has a value; otherwise we
+          // fall back to the shadow.
+          const cloud = st || {};
+          let shadow = {};
+          try {
+            const raw = localStorage.getItem(SETTINGS_SHADOW_KEY);
+            if (raw) shadow = JSON.parse(raw) || {};
+          } catch (e) {}
+          const merged = rescueMergeSettings(cloud, shadow);
+          setAppSettings(merged);
+          // If the merge actually added anything the cloud was missing,
+          // write it back so we're not permanently depending on the shadow.
+          try {
+            if (JSON.stringify(merged) !== JSON.stringify(cloud)) {
+              lastSettingsWriteRef.current = Date.now();
+              settingsWriteChainRef.current = settingsWriteChainRef.current
+                .catch(() => {})
+                .then(async () => {
+                  try { await saveSettings(merged); }
+                  catch (e) { console.error("Rescue-merge save failed:", e); }
+                  lastSettingsWriteRef.current = Date.now();
+                });
+            }
+          } catch (e) {}
         } else {
           // ── Local mode: original localStorage path
           let raw = null;
@@ -1347,27 +1381,40 @@ function MainApp({ user }) {
     }
   };
 
-  // Update a single setting key in cloud mode. Optimistically updates local
-  // state via the FUNCTIONAL setter (so `prev` is always the latest state —
-  // never a stale closure snapshot), then writes the full merged settings
-  // blob to Supabase. Using functional setState here is the root fix for
-  // "I added a Quick Launch tile and it keeps disappearing" — if two
-  // setting changes happened near each other (or a realtime echo bumped
-  // state in between), the second save was previously using an OLD
-  // appSettings from closure and clobbering the first save's additions.
-  // In local mode this is a no-op — widgets manage their own localStorage.
+  // Update a single setting key. Four layers of defense against lost edits:
+  //   (1) Functional setAppSettings so the save blob reflects CURRENT state
+  //       even if a realtime echo bumped state between keystrokes.
+  //   (2) Chained promises so concurrent saves can't arrive at Supabase in
+  //       the wrong order and last-write-wins the stale one.
+  //   (3) Shadow write to localStorage every time — survives tab close,
+  //       offline, Supabase hiccup. On next load we merge with cloud so a
+  //       slow write that didn't persist can't silently drop the user's
+  //       addition.
+  //   (4) Suppression window around the realtime echo (set to Date.now()
+  //       before AND after the save) so our own echo doesn't trigger a
+  //       reload that reads a replica that hasn't caught up.
   const updateSetting = async (key, value) => {
     let snapshot;
     setAppSettings(prev => {
       snapshot = { ...(prev || {}), [key]: value };
       return snapshot;
     });
+    // (3) Shadow-write to localStorage immediately so a crash/close/network
+    // failure can't lose the value. SETTINGS_SHADOW_KEY is read on next load.
+    try { localStorage.setItem(SETTINGS_SHADOW_KEY, JSON.stringify(snapshot)); } catch (e) {}
     if (isCloud) {
-      lastSettingsWriteRef.current = Date.now(); // Mark write so realtime echo is suppressed
-      try { await saveSettings(snapshot); }
-      catch (e) { console.error(`Save setting ${key} failed:`, e); }
-      // Keep suppression window alive until the write + echo round-trip completes
-      lastSettingsWriteRef.current = Date.now();
+      lastSettingsWriteRef.current = Date.now(); // (4) pre-save suppression mark
+      // (2) Serialize this save behind any in-flight ones. Each call returns
+      // the promise it added to the chain, so callers can still await.
+      const next = settingsWriteChainRef.current
+        .catch(() => {}) // one failure doesn't break the chain
+        .then(async () => {
+          try { await saveSettings(snapshot); }
+          catch (e) { console.error(`Save setting ${key} failed:`, e); }
+          lastSettingsWriteRef.current = Date.now(); // (4) post-save mark
+        });
+      settingsWriteChainRef.current = next;
+      return next;
     }
   };
 
@@ -1877,6 +1924,45 @@ function faviconUrl(url) {
 }
 
 const LINKS_STORAGE_KEY = "jct_home_links";
+// Shadow copy of the WHOLE cloud settings blob, written locally on every
+// updateSetting call. Used on load to rescue entries the cloud may have
+// lost (slow save never persisted, Supabase hiccup, bad realtime echo,
+// another tab that wrote a stale blob). Only arrays and objects are
+// rescued — never overwrites a non-empty cloud value with a stale one.
+const SETTINGS_SHADOW_KEY = "jct_settings_shadow_v1";
+
+// Merge cloud settings with the local shadow. For every key:
+//  - If both sides are arrays: union by a stable key (id || url || label ||
+//    JSON) so a slow cloud save that missed one entry doesn't permanently
+//    lose it. Cloud ordering wins; shadow-only items are appended.
+//  - If both sides are objects: prefer cloud, fill gaps from shadow.
+//  - Otherwise: cloud wins unless cloud is nullish/empty, in which case
+//    shadow wins.
+function rescueMergeSettings(cloud, shadow) {
+  if (!shadow || typeof shadow !== "object") return cloud || {};
+  if (!cloud || typeof cloud !== "object") return shadow;
+  const out = { ...cloud };
+  for (const key of Object.keys(shadow)) {
+    const c = cloud[key];
+    const s = shadow[key];
+    if (Array.isArray(c) && Array.isArray(s)) {
+      const keyOf = (item) => {
+        if (!item || typeof item !== "object") return JSON.stringify(item);
+        return item.id || item.url || item.label || item.name || JSON.stringify(item);
+      };
+      const seen = new Set(c.map(keyOf));
+      const missing = s.filter(item => !seen.has(keyOf(item)));
+      out[key] = missing.length > 0 ? [...c, ...missing] : c;
+    } else if (c && typeof c === "object" && s && typeof s === "object") {
+      out[key] = { ...s, ...c };
+    } else if (c === undefined || c === null || c === "") {
+      out[key] = s;
+    } else {
+      out[key] = c;
+    }
+  }
+  return out;
+}
 const NOTES_STORAGE_KEY = "jct_quick_notes";
 const TODOS_TODAY_KEY = "jct_todos_today";
 const TODOS_GENERAL_KEY = "jct_todos_general";
@@ -1914,6 +2000,226 @@ const DEFAULT_LAYOUT = [
 const HOME_LAT = 46.0093;
 const HOME_LON = -122.8443;
 const HOME_LABEL = "Kalama, WA";
+
+// ─── Home Search Bar ────────────────────────────────────────────────────────
+// Inline live-search at the top of the Home tab. Searches across transactions,
+// future listings/buyers, vendors, contacts, Quick Launch links, and app tabs.
+// Results are click-to-jump: a transaction opens its modal, a future listing
+// opens its tab, a Quick Launch link opens the URL in a new tab, a tab name
+// navigates there.
+function HomeSearchBar({ transactions, futureListings, futureBuyers, vendors, appSettings, onOpen, onGoToView }) {
+  const [query, setQuery] = useState("");
+  const [showResults, setShowResults] = useState(false);
+  const containerRef = useRef(null);
+
+  // Close the dropdown when clicking outside
+  useEffect(() => {
+    const onDocClick = (e) => {
+      if (containerRef.current && !containerRef.current.contains(e.target)) {
+        setShowResults(false);
+      }
+    };
+    document.addEventListener("mousedown", onDocClick);
+    return () => document.removeEventListener("mousedown", onDocClick);
+  }, []);
+
+  const q = query.trim().toLowerCase();
+  const results = useMemo(() => {
+    if (!q) return [];
+    const out = [];
+    const match = (text) => text && String(text).toLowerCase().includes(q);
+
+    // Transactions
+    for (const t of (transactions || [])) {
+      const contactMatch = (t.sellerContactsList || []).concat(t.buyerContactsList || [])
+        .some(c => match(c?.name) || match(c?.email) || match(c?.phone));
+      if (match(t.address) || match(t.city) || match(t.sellerName) || match(t.buyerName)
+          || match(t.status) || contactMatch) {
+        out.push({
+          kind: "transaction",
+          id: t.id,
+          label: t.address || "(no address)",
+          sub: [t.city, t.status].filter(Boolean).join(" · "),
+          onOpen: () => onOpen && onOpen(t),
+        });
+      }
+    }
+
+    // Future listings
+    for (const f of (futureListings || [])) {
+      if (match(f.address) || match(f.city) || match(f.ownerName)
+          || match(f.ownerPhone) || match(f.ownerEmail) || match(f.notes)) {
+        out.push({
+          kind: "future listing",
+          id: f.id,
+          label: f.address || f.ownerName || "(unnamed)",
+          sub: ["Future Listing", f.ownerName].filter(Boolean).join(" · "),
+          onOpen: () => onGoToView && onGoToView("futureListings"),
+        });
+      }
+    }
+
+    // Future buyers
+    for (const b of (futureBuyers || [])) {
+      if (match(b.name) || match(b.phone) || match(b.email) || match(b.criteria) || match(b.notes)) {
+        out.push({
+          kind: "future buyer",
+          id: b.id,
+          label: b.name || "(unnamed)",
+          sub: ["Future Buyer", b.criteria].filter(Boolean).join(" · "),
+          onOpen: () => onGoToView && onGoToView("futureBuyers"),
+        });
+      }
+    }
+
+    // Vendors
+    for (const v of (vendors || [])) {
+      if (match(v.name) || match(v.service) || match(v.phone) || match(v.email) || match(v.notes)) {
+        out.push({
+          kind: "vendor",
+          id: v.id,
+          label: v.name || "(unnamed)",
+          sub: ["Vendor", v.service].filter(Boolean).join(" · "),
+          onOpen: () => onGoToView && onGoToView("vendors"),
+        });
+      }
+    }
+
+    // Quick Launch links
+    const links = (appSettings?.home_links) || [];
+    for (const l of links) {
+      if (match(l.label) || match(l.url)) {
+        out.push({
+          kind: "link",
+          id: l.url || l.label,
+          label: l.label || l.url,
+          sub: l.url,
+          onOpen: () => { if (l.url) window.open(l.url, "_blank", "noopener"); },
+        });
+      }
+    }
+
+    // App tabs — type "pipeline" and get there in one click
+    const tabs = [
+      { id: "home", label: "Home" },
+      { id: "todos", label: "To-Dos" },
+      { id: "dashboard", label: "Pipeline" },
+      { id: "futureListings", label: "Future Listings" },
+      { id: "listings", label: "Active Transactions" },
+      { id: "buyers", label: "Pending Transactions" },
+      { id: "closed", label: "Closed Transactions" },
+      { id: "futureBuyers", label: "Future Buyers" },
+      { id: "vendors", label: "Vendors" },
+      { id: "social", label: "Social Media" },
+    ];
+    for (const tab of tabs) {
+      if (match(tab.label)) {
+        out.push({
+          kind: "tab",
+          id: `tab_${tab.id}`,
+          label: `Open ${tab.label}`,
+          sub: "Jump to tab",
+          onOpen: () => onGoToView && onGoToView(tab.id),
+        });
+      }
+    }
+
+    return out.slice(0, 30); // cap to keep the dropdown scannable
+  }, [q, transactions, futureListings, futureBuyers, vendors, appSettings, onOpen, onGoToView]);
+
+  const badgeColor = {
+    "transaction":    "#1A2C47",
+    "future listing": "#5E8B7E",
+    "future buyer":   "#9B7E4E",
+    "vendor":         "#7A4A6E",
+    "link":           "#1F6FD1",
+    "tab":            "#8A7E6B",
+  };
+
+  return (
+    <div ref={containerRef} style={{ position: "relative", margin: "0 0 16px 0" }}>
+      <div style={{ position: "relative" }}>
+        <Search size={16} style={{ position: "absolute", left: 14, top: "50%", transform: "translateY(-50%)", color: "var(--ink-soft)", pointerEvents: "none" }} />
+        <input
+          type="search"
+          value={query}
+          onChange={(e) => { setQuery(e.target.value); setShowResults(true); }}
+          onFocus={() => setShowResults(true)}
+          placeholder="Search transactions, future leads, vendors, contacts, links, tabs…"
+          style={{
+            width: "100%",
+            padding: "12px 14px 12px 40px",
+            border: "1px solid var(--ink-line)",
+            borderRadius: 10,
+            background: "var(--paper)",
+            color: "var(--ink)",
+            fontSize: 14,
+            fontFamily: "inherit",
+            outline: "none",
+          }}
+          onKeyDown={(e) => {
+            if (e.key === "Escape") { setQuery(""); setShowResults(false); e.currentTarget.blur(); }
+            else if (e.key === "Enter" && results[0]) { results[0].onOpen(); setShowResults(false); }
+          }}
+        />
+        {query && (
+          <button
+            onClick={() => { setQuery(""); setShowResults(false); }}
+            style={{ position: "absolute", right: 10, top: "50%", transform: "translateY(-50%)", background: "transparent", border: "none", cursor: "pointer", color: "var(--ink-soft)", padding: 4 }}
+            title="Clear">
+            <X size={16} />
+          </button>
+        )}
+      </div>
+      {showResults && q && (
+        <div style={{
+          position: "absolute", top: "100%", left: 0, right: 0, marginTop: 4,
+          background: "var(--paper)", border: "1px solid var(--ink-line)",
+          borderRadius: 10, boxShadow: "0 8px 24px rgba(0,0,0,0.12)",
+          maxHeight: 420, overflowY: "auto", zIndex: 30,
+        }}>
+          {results.length === 0 ? (
+            <div style={{ padding: "14px 16px", color: "var(--ink-soft)", fontSize: 13, fontStyle: "italic" }}>
+              No matches for "{query}".
+            </div>
+          ) : (
+            results.map((r, i) => (
+              <button
+                key={`${r.kind}_${r.id}_${i}`}
+                onClick={() => { r.onOpen(); setShowResults(false); setQuery(""); }}
+                style={{
+                  width: "100%", padding: "10px 14px",
+                  background: "transparent", border: "none",
+                  borderBottom: i === results.length - 1 ? "none" : "1px solid var(--ink-line)",
+                  cursor: "pointer", textAlign: "left", fontFamily: "inherit",
+                  display: "flex", gap: 10, alignItems: "center",
+                }}
+                onMouseEnter={(e) => e.currentTarget.style.background = "var(--paper-soft, #F5F1E8)"}
+                onMouseLeave={(e) => e.currentTarget.style.background = "transparent"}>
+                <span style={{
+                  fontSize: 9, textTransform: "uppercase", letterSpacing: "0.08em",
+                  fontWeight: 700, color: "#fff",
+                  background: badgeColor[r.kind] || "var(--ink)",
+                  padding: "2px 6px", borderRadius: 4, flexShrink: 0,
+                }}>{r.kind}</span>
+                <span style={{ flex: 1, minWidth: 0 }}>
+                  <div style={{ fontSize: 13, fontWeight: 600, color: "var(--ink)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                    {r.label}
+                  </div>
+                  {r.sub && (
+                    <div style={{ fontSize: 11, color: "var(--ink-soft)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                      {r.sub}
+                    </div>
+                  )}
+                </span>
+              </button>
+            ))
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
 
 // ════════════════════════════════════════════════════════════════════════════
 // HOME BASE — fully customizable widget dashboard
@@ -2085,6 +2391,19 @@ function HomeBase({ transactions, stats, futureListings, futureBuyers, vendors, 
           </div>
         </div>
       </div>
+
+      {/* Global search — type anything, jump anywhere */}
+      {!editMode && (
+        <HomeSearchBar
+          transactions={transactions}
+          futureListings={futureListings}
+          futureBuyers={futureBuyers}
+          vendors={vendors}
+          appSettings={appSettings}
+          onOpen={onOpen}
+          onGoToView={onGoToView}
+        />
+      )}
 
       {urgent.length > 0 && !editMode && (
         <button onClick={onGoToPipeline} style={styles.urgentPill}>
